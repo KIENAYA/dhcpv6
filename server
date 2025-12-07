@@ -1,0 +1,458 @@
+// delegating_router.go
+// Delegating Router - Sử dụng github.com/insomniacslk/dhcp/dhcpv6
+package main
+
+import (
+	"encoding/binary"
+	"fmt"
+	"net"
+	"os"
+	"time"
+
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
+	"github.com/google/gopacket/pcap"
+	"github.com/insomniacslk/dhcp/dhcpv6"
+	"github.com/insomniacslk/dhcp/iana"
+)
+
+type PrefixPool struct {
+	prefixes []net.IPNet
+	index    int
+}
+
+func NewPrefixPool() *PrefixPool {
+	return &PrefixPool{
+		prefixes: []net.IPNet{
+			{IP: net.ParseIP("2001:db8:1000::"), Mask: net.CIDRMask(56, 128)},
+			{IP: net.ParseIP("2001:db8:2000::"), Mask: net.CIDRMask(56, 128)},
+			{IP: net.ParseIP("2001:db8:3000::"), Mask: net.CIDRMask(56, 128)},
+		},
+		index: 0,
+	}
+}
+
+func (p *PrefixPool) Allocate() net.IPNet {
+	prefix := p.prefixes[p.index]
+	p.index = (p.index + 1) % len(p.prefixes)
+	return prefix
+}
+
+type DelegatingRouter struct {
+	localIP    net.IP
+	remoteIP   net.IP
+	localMAC   net.HardwareAddr
+	remoteMAC  net.HardwareAddr
+	duid       dhcpv6.DUID
+	iface      string
+	handle     *pcap.Handle
+	prefixPool *PrefixPool
+}
+
+func NewDelegatingRouter(iface string) (*DelegatingRouter, error) {
+	handle, err := pcap.OpenLive(iface, 1600, true, pcap.BlockForever)
+	if err != nil {
+		return nil, err
+	}
+
+	err = handle.SetBPFFilter("udp and (port 546 or port 547)")
+	if err != nil {
+		handle.Close()
+		return nil, err
+	}
+
+	// Create DUID-LLT for server
+	duid := dhcpv6.DUID(&dhcpv6.DUIDLLT{
+		HWType:        iana.HWTypeEthernet,
+		Time:          dhcpv6.GetTime(),
+		LinkLayerAddr: net.HardwareAddr{0x00, 0x11, 0x22, 0x33, 0x44, 0x55},
+	})
+
+	return &DelegatingRouter{
+		localIP:    net.ParseIP("fe80::cafe:1"),
+		remoteIP:   net.ParseIP("fe80::1234:5678"),
+		localMAC:   net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
+		remoteMAC:  net.HardwareAddr{0x00, 0x11, 0x22, 0x33, 0x44, 0x55},
+		duid:       duid,
+		iface:      iface,
+		handle:     handle,
+		prefixPool: NewPrefixPool(),
+	}, nil
+}
+
+func (dr *DelegatingRouter) Close() {
+	if dr.handle != nil {
+		dr.handle.Close()
+	}
+}
+
+func (dr *DelegatingRouter) Run() {
+	fmt.Println("=== DELEGATING ROUTER STARTED ===")
+	fmt.Printf("Local IPv6: %s\n", dr.localIP)
+	fmt.Printf("Server DUID: %s\n", dr.duid.String())
+	fmt.Printf("Prefix Pool: %v\n\n", dr.prefixPool.prefixes)
+	fmt.Println("Waiting for DHCPv6 messages...\n")
+
+	packetSource := gopacket.NewPacketSource(dr.handle, dr.handle.LinkType())
+
+	for packet := range packetSource.Packets() {
+		dr.handlePacket(packet)
+	}
+}
+
+func (dr *DelegatingRouter) handlePacket(packet gopacket.Packet) {
+	appLayer := packet.ApplicationLayer()
+	if appLayer == nil {
+		return
+	}
+
+	payload := appLayer.Payload()
+	msg, err := dhcpv6.FromBytes(payload)
+	if err != nil {
+		return
+	}
+
+	switch msg.Type() {
+	case dhcpv6.MessageTypeSolicit:
+		dr.handleSolicit(msg)
+	case dhcpv6.MessageTypeRequest:
+		dr.handleRequest(msg)
+	case dhcpv6.MessageTypeRenew:
+		dr.handleRenew(msg)
+	case dhcpv6.MessageTypeRebind:
+		dr.handleRebind(msg)
+	}
+}
+
+func (dr *DelegatingRouter) handleSolicit(solicit *dhcpv6.Message) {
+	fmt.Println("[←] Received DHCPv6 SOLICIT")
+
+	// Get Client ID
+	clientIDOpt := solicit.GetOneOption(dhcpv6.OptionClientID)
+	if clientIDOpt == nil {
+		fmt.Println("    ✗ No Client ID found")
+		return
+	}
+	clientID, ok := clientIDOpt.(*dhcpv6.OptClientID)
+	if !ok {
+		return
+	}
+	fmt.Printf("    Client DUID: %s\n", clientID.DUID.String())
+
+	// Get IA_PD
+	iaPDOpt := solicit.GetOneOption(dhcpv6.OptionIAPD)
+	if iaPDOpt == nil {
+		fmt.Println("    ✗ No IA_PD found")
+		return
+	}
+	iaPD, ok := iaPDOpt.(*dhcpv6.OptIAPD)
+	if !ok {
+		return
+	}
+
+	// Build Advertise
+	advertise, err := dr.buildAdvertise(solicit, iaPD)
+	if err != nil {
+		fmt.Printf("    ✗ Error building Advertise: %v\n", err)
+		return
+	}
+
+	// Send Advertise
+	err = dr.sendDHCPv6(advertise)
+	if err != nil {
+		fmt.Printf("    ✗ Error sending Advertise: %v\n", err)
+		return
+	}
+
+	// Display info
+	iaPDResp := advertise.Options.OneIAPD()
+	if iaPDResp != nil {
+		for _, prefix := range iaPDResp.Options.Prefixes() {
+			if prefix != nil && prefix.Prefix != nil {
+				fmt.Printf("[→] Sending DHCPv6 ADVERTISE\n")
+				prefixLen, _ := prefix.Prefix.Mask.Size()
+				fmt.Printf("    Offering prefix: %s/%d\n\n", prefix.Prefix.IP, prefixLen)
+			}
+		}
+	}
+}
+
+func (dr *DelegatingRouter) handleRequest(request *dhcpv6.Message) {
+	fmt.Println("[←] Received DHCPv6 REQUEST")
+
+	// Get Client ID
+	clientIDOpt := request.GetOneOption(dhcpv6.OptionClientID)
+	if clientIDOpt == nil {
+		fmt.Println("    ✗ No Client ID found")
+		return
+	}
+	clientID, ok := clientIDOpt.(*dhcpv6.OptClientID)
+	if !ok {
+		return
+	}
+	fmt.Printf("    Client DUID: %s\n", clientID.DUID.String())
+
+	// Get Server ID - verify it's for us
+	serverIDOpt := request.GetOneOption(dhcpv6.OptionServerID)
+	if serverIDOpt == nil {
+		fmt.Println("    ✗ No Server ID found")
+		return
+	}
+
+	// Get IA_PD
+	iaPDOpt := request.GetOneOption(dhcpv6.OptionIAPD)
+	if iaPDOpt == nil {
+		fmt.Println("    ✗ No IA_PD found")
+		return
+	}
+	iaPD, ok := iaPDOpt.(*dhcpv6.OptIAPD)
+	if !ok {
+		return
+	}
+
+	// Build Reply
+	reply, err := dr.buildReply(request, iaPD)
+	if err != nil {
+		fmt.Printf("    ✗ Error building Reply: %v\n", err)
+		return
+	}
+
+	// Send Reply
+	err = dr.sendDHCPv6(reply)
+	if err != nil {
+		fmt.Printf("    ✗ Error sending Reply: %v\n", err)
+		return
+	}
+
+	// Display info
+	iaPDResp := reply.Options.OneIAPD()
+	if iaPDResp != nil {
+		for _, prefix := range iaPDResp.Options.Prefixes() {
+			if prefix != nil && prefix.Prefix != nil {
+				fmt.Printf("[→] Sending DHCPv6 REPLY\n")
+				prefixLen, _ := prefix.Prefix.Mask.Size()
+				fmt.Printf("    Delegated prefix: %s/%d\n", prefix.Prefix.IP, prefixLen)
+				fmt.Printf("    Preferred lifetime: %v\n", prefix.PreferredLifetime)
+				fmt.Printf("    Valid lifetime: %v\n\n", prefix.ValidLifetime)
+			}
+		}
+	}
+}
+
+func (dr *DelegatingRouter) handleRenew(renew *dhcpv6.Message) {
+	fmt.Println("[←] Received DHCPv6 RENEW")
+	// Similar to Request handling
+	dr.handleRequest(renew)
+}
+
+func (dr *DelegatingRouter) handleRebind(rebind *dhcpv6.Message) {
+	fmt.Println("[←] Received DHCPv6 REBIND")
+	// Similar to Request handling
+	dr.handleRequest(rebind)
+}
+
+func (dr *DelegatingRouter) buildAdvertise(solicit *dhcpv6.Message, iaPD *dhcpv6.OptIAPD) (*dhcpv6.Message, error) {
+	advertise, err := dhcpv6.NewMessage()
+	if err != nil {
+		return nil, err
+	}
+
+	advertise.MessageType = dhcpv6.MessageTypeAdvertise
+	advertise.TransactionID = solicit.TransactionID
+
+	// Add Client ID from Solicit
+	clientID := solicit.GetOneOption(dhcpv6.OptionClientID)
+	if clientID != nil {
+		advertise.AddOption(clientID)
+	}
+
+	// Add Server ID
+	advertise.AddOption(&dhcpv6.OptServerID{DUID: dr.duid})
+
+	// Allocate prefix
+	prefix := dr.prefixPool.Allocate()
+	prefixLen, _ := prefix.Mask.Size()
+
+	// Build IA_PD response with prefix
+	prefixNet := &net.IPNet{
+		IP:   prefix.IP,
+		Mask: prefix.Mask,
+	}
+
+	iaPDResp := &dhcpv6.OptIAPD{
+		IaId: iaPD.IaId,
+		T1:   iaPD.T1,
+		T2:   iaPD.T2,
+		Options: dhcpv6.PDOptions{
+			Options: dhcpv6.Options{
+				dhcpv6.Options: []dhcpv6.Option{
+					&dhcpv6.OptIAPrefix{
+						PreferredLifetime: 3600 * time.Second,
+						ValidLifetime:     7200 * time.Second,
+						Prefix:            prefixNet,
+					},
+				},
+			},
+		},
+	}
+	advertise.AddOption(iaPDResp)
+
+	// Add DNS servers
+	advertise.AddOption(dhcpv6.OptDNS(
+		net.ParseIP("2001:4860:4860::8888"),
+		net.ParseIP("2001:4860:4860::8844"),
+	))
+
+	return advertise, nil
+}
+
+func (dr *DelegatingRouter) buildReply(request *dhcpv6.Message, iaPD *dhcpv6.OptIAPD) (*dhcpv6.Message, error) {
+	reply, err := dhcpv6.NewMessage()
+	if err != nil {
+		return nil, err
+	}
+
+	reply.MessageType = dhcpv6.MessageTypeReply
+	reply.TransactionID = request.TransactionID
+
+	// Add Client ID from Request
+	clientID := request.GetOneOption(dhcpv6.OptionClientID)
+	if clientID != nil {
+		reply.AddOption(clientID)
+	}
+
+	// Add Server ID
+	reply.UpdateOption(&dhcpv6.OptServerID{DUID: dr.duid})
+
+	// Get the prefix from the request (should be the one we offered)
+	var requestedPrefix *net.IPNet
+	for _, prefix := range iaPD.Options.Prefixes() {
+		if prefix != nil && prefix.Prefix != nil {
+			requestedPrefix = prefix.Prefix
+			break
+		}
+	}
+
+	// If no prefix in request, allocate a new one
+	if requestedPrefix == nil {
+		prefix := dr.prefixPool.Allocate()
+		requestedPrefix = &net.IPNet{
+			IP:   prefix.IP,
+			Mask: prefix.Mask,
+		}
+	}
+
+	// Build IA_PD response with confirmed prefix
+	iaPDResp := &dhcpv6.OptIAPD{
+		IaId: iaPD.IaId,
+		T1:   3600 * time.Second,
+		T2:   5400 * time.Second,
+	}
+	iaPDResp.Options.Add(&dhcpv6.OptIAPrefix{
+		PreferredLifetime: 3600 * time.Second,
+		ValidLifetime:     7200 * time.Second,
+		Prefix:            requestedPrefix,
+	})
+
+	reply.AddOption(iaPDResp)
+
+	// Add DNS servers
+	reply.UpdateOption(dhcpv6.OptDNS(
+		net.ParseIP("2001:4860:4860::8888"),
+		net.ParseIP("2001:4860:4860::8844"),
+	))
+
+	// Add Domain Search List
+	labels := &dhcpv6.RFC1035label{
+		Labels: []string{"example.com", "test.local"},
+	}
+	reply.UpdateOption(dhcpv6.OptDomainSearchList(labels))
+
+	return reply, nil
+}
+
+func (dr *DelegatingRouter) sendDHCPv6(msg *dhcpv6.Message) error {
+	dhcpBytes := msg.ToBytes()
+	packet := dr.buildGTPUPacket(dhcpBytes)
+	return dr.handle.WritePacketData(packet)
+}
+
+func (dr *DelegatingRouter) buildGTPUPacket(dhcpPayload []byte) []byte {
+	// Ethernet
+	eth := &layers.Ethernet{
+		SrcMAC:       dr.localMAC,
+		DstMAC:       dr.remoteMAC,
+		EthernetType: layers.EthernetTypeIPv4,
+	}
+
+	// Outer IPv4
+	outerIP := &layers.IPv4{
+		Version:  4,
+		IHL:      5,
+		TTL:      64,
+		Protocol: layers.IPProtocolUDP,
+		SrcIP:    net.ParseIP("10.0.1.1").To4(),
+		DstIP:    net.ParseIP("10.0.1.2").To4(),
+	}
+
+	// Outer UDP
+	outerUDP := &layers.UDP{
+		SrcPort: 2152,
+		DstPort: 2152,
+	}
+	outerUDP.SetNetworkLayerForChecksum(outerIP)
+
+	// Inner IPv6
+	innerIPv6 := &layers.IPv6{
+		Version:    6,
+		NextHeader: layers.IPProtocolUDP,
+		HopLimit:   64,
+		SrcIP:      dr.localIP,
+		DstIP:      dr.remoteIP,
+	}
+
+	// Inner UDP
+	innerUDP := &layers.UDP{
+		SrcPort: 547,
+		DstPort: 546,
+	}
+	innerUDP.SetNetworkLayerForChecksum(innerIPv6)
+
+	// Serialize inner packet
+	bufInner := gopacket.NewSerializeBuffer()
+	opts := gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}
+	gopacket.SerializeLayers(bufInner, opts, innerIPv6, innerUDP, gopacket.Payload(dhcpPayload))
+	innerPacket := bufInner.Bytes()
+
+	// GTP-U Header
+	gtpBytes := make([]byte, 8)
+	gtpBytes[0] = 0x30 // Version 1, PT=1
+	gtpBytes[1] = 0xFF // T-PDU
+	binary.BigEndian.PutUint16(gtpBytes[2:4], uint16(len(innerPacket)))
+	binary.BigEndian.PutUint32(gtpBytes[4:8], 0x12345678) // TEID
+
+	gtpPayload := append(gtpBytes, innerPacket...)
+
+	// Serialize outer packet
+	bufOuter := gopacket.NewSerializeBuffer()
+	gopacket.SerializeLayers(bufOuter, opts, eth, outerIP, outerUDP, gopacket.Payload(gtpPayload))
+
+	return bufOuter.Bytes()
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Println("Usage: go run delegating_router.go <interface>")
+		fmt.Println("Example: go run delegating_router.go eth0")
+		return
+	}
+
+	dr, err := NewDelegatingRouter(os.Args[1])
+	if err != nil {
+		fmt.Printf("Error: %v\n", err)
+		return
+	}
+	defer dr.Close()
+
+	dr.Run()
+}
